@@ -1,0 +1,43 @@
+# One command to run the whole thing:  docker compose up --build
+#
+# Two services, because they scale differently. The CV service is CPU-bound and
+# is the thing you add replicas of; the web app is stateless and cheap.
+services:
+  cv:
+    build:
+      context: ./services/cv
+    image: buildflow/plan2ifc-cv:0.1.0
+    environment:
+      P2I_DATA_DIR: /data
+      P2I_DATABASE_URL: sqlite:////data/plan2ifc.db
+      P2I_WORKER_THREADS: "2"
+      P2I_CORS_ORIGINS: http://localhost:3000
+      P2I_MAX_UPLOAD_MB: "30"
+      # Off by default: the pipeline is fully deterministic and needs no API key.
+      # Turn on to have an LLM name rooms OCR could not read. It never sees or
+      # emits a coordinate - see docs/LLM_POLICY.md.
+      P2I_ENABLE_LLM_LABELLER: "0"
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    ports:
+      - "8000:8000"
+    volumes:
+      - plan2ifc-data:/data
+    restart: unless-stopped
+
+  web:
+    build:
+      context: ./apps/web
+      args:
+        NEXT_PUBLIC_API_BASE: http://localhost:8000
+    image: buildflow/plan2ifc-web:0.1.0
+    environment:
+      NEXT_PUBLIC_API_BASE: http://localhost:8000
+    ports:
+      - "3000:3000"
+    depends_on:
+      cv:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  plan2ifc-data:

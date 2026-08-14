@@ -1,0 +1,39 @@
+# Pinned runtime set used by the Docker image and CI.
+#
+# These are the versions the test suite and the eval baseline are actually run
+# against, not a hand-written wishlist - an earlier revision of this file pinned
+# opencv-python-headless==4.13.0.88 and rapidfuzz==3.14.4, neither of which was
+# ever published, so a clean `pip install -r requirements.txt` failed outright.
+#
+# To regenerate after changing a dependency:
+#     pip install -U <package> && pytest && python -m plan2ifc eval run ...
+#     pip freeze | grep -iE '^(numpy|opencv|scikit-image|scipy|pydantic|ifcopenshell|fastapi|uvicorn|python-multipart|sqlalchemy|rapidfuzz|httpx|pytesseract|pypdfium2|ezdxf)='
+#
+# To check a pin exists and has a wheel for the target platform before
+# committing it:
+#     pip download --only-binary=:all: --platform win_amd64 \
+#         --python-version 312 --no-deps <pkg>==<ver> -d /tmp/whl
+#
+# All of the below are verified to have cp312 win_amd64 wheels, so Windows users
+# need no compiler.
+#
+# Note: Tesseract itself is NOT a Python package and is not installed by this
+# file. Without it the pipeline silently loses the drawing's labels - see
+# docs/SETUP.md, which explains why that looks like a geometry bug.
+
+numpy==2.2.6
+opencv-python-headless==4.13.0.92
+scikit-image==0.25.2
+scipy==1.15.3
+pydantic==2.13.4
+pydantic-settings==2.15.0
+ifcopenshell==0.8.5
+fastapi==0.141.1
+uvicorn[standard]==0.52.1
+python-multipart==0.0.32
+sqlalchemy==2.0.51
+rapidfuzz==3.14.5
+httpx==0.28.1
+pytesseract==0.3.13
+pypdfium2==5.9.0
+ezdxf==1.4.4

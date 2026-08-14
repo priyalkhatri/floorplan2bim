@@ -1,0 +1,86 @@
+name: CI
+
+on:
+  push: { branches: [main] }
+  pull_request:
+
+jobs:
+  # The pinned set has to actually install, on the platforms people run it on.
+  # This job exists because it did not: requirements.txt pinned
+  # opencv-python-headless==4.13.0.88 and rapidfuzz==3.14.4, versions that were
+  # never published, and nothing in CI ever ran `pip install -r requirements.txt`
+  # so it went unnoticed until a clean Windows checkout failed at step one.
+  # Windows and 3.12 are here because that is what the failure was reported on.
+  requirements:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python-version: ["3.11", "3.12"]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: services/cv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Pinned set installs cleanly
+        run: pip install -r requirements.txt
+      - name: Package imports
+        run: |
+          pip install -e . --no-deps
+          python -c "import plan2ifc; from plan2ifc.pipeline.runner import convert; print(plan2ifc.__version__)"
+
+  cv:
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12"]
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: services/cv
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: System deps
+        run: sudo apt-get update && sudo apt-get install -y tesseract-ocr tesseract-ocr-eng libgl1 libglib2.0-0
+      - name: Tesseract must be present, or the scores below are meaningless
+        run: tesseract --version
+      - run: pip install -e ".[all]"
+      - run: ruff check src tests
+      - run: pytest -q
+
+      # The eval gate is the point of the harness: a change that lowers the
+      # score fails the build, so "better" is a number rather than an opinion.
+      - name: Score against the baseline
+        run: |
+          python -m plan2ifc eval build-dataset datasets/synthetic
+          python -m plan2ifc eval run datasets/synthetic -o eval_out -j 2 --baseline eval/baseline.json
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: scorecard-py${{ matrix.python-version }}
+          path: services/cv/eval_out/scorecard.md
+
+  web:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/web/package-lock.json
+      - run: npm install
+      - run: npm run typecheck
+      - run: npm run build

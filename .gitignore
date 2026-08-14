@@ -1,0 +1,36 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Node
+node_modules/
+.next/
+next-env.d.ts
+*.tsbuildinfo
+
+# Runtime + outputs
+data/
+out/
+eval_out/
+services/cv/datasets/synthetic/
+*.ifc
+!docs/samples/*.ifc
+
+# Local env
+.env
+.env.local
+
+# Local tooling settings (per-machine, not project config)
+.claude/
+.vscode/
+.idea/
+
+# OS
+.DS_Store
