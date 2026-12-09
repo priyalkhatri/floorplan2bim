@@ -14,11 +14,14 @@
  * identical for rectangular openings).
  */
 
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import * as THREE from "three";
-import type { BuildingModel, Opening, Wall } from "../lib/types";
+import { RoomEnvironment } from "three/examples/jsm/environments/RoomEnvironment.js";
+import type { BuildingModel, Opening, Point, Wall } from "../lib/types";
 import {
+  distanceToSegment,
   modelBounds,
+  pointInPolygon,
   polygonArea,
   polygonCentroid,
   wallDirection,
@@ -31,9 +34,433 @@ interface Props {
 
 type ViewPreset = "iso" | "top" | "front";
 
-/** Scene background. Kept in sync with --bg so the canvas and the app chrome
- *  are the same black and the viewport reads as a hole in the page. */
-const BG = 0x0a0c10;
+/** Studio backdrop: a neutral warm-grey gradient. Its bottom colour is also
+ *  the fog colour, so the ground fades into it without a visible edge. */
+const HORIZON = 0xd8d4cd;
+
+function makeBackdrop(): THREE.Texture {
+  const canvas = document.createElement("canvas");
+  canvas.width = 2;
+  canvas.height = 256;
+  const c = canvas.getContext("2d")!;
+  const gradient = c.createLinearGradient(0, 0, 0, 256);
+  gradient.addColorStop(0, "#f4f2ee");
+  gradient.addColorStop(0.6, "#e3e0da");
+  gradient.addColorStop(1, "#d8d4cd");
+  c.fillStyle = gradient;
+  c.fillRect(0, 0, 2, 256);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  return texture;
+}
+
+/** Small deterministic PRNG so textures look the same on every load. */
+function rng(seed: number) {
+  return () => {
+    seed = (seed * 1664525 + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+}
+
+function finishTexture(canvas: HTMLCanvasElement): THREE.CanvasTexture {
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.anisotropy = 8;
+  return texture;
+}
+
+/**
+ * A seamless plaster / concrete surface: a base colour, soft tonal blotches
+ * and fine grain. Flat colour reads as plastic; this reads as a material.
+ */
+function makeSurfaceTexture(
+  base: string,
+  { grain, blotch, seed }: { grain: number; blotch: number; seed: number },
+): THREE.CanvasTexture {
+  const size = 256;
+  const random = rng(seed);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const c = canvas.getContext("2d")!;
+  c.fillStyle = base;
+  c.fillRect(0, 0, size, size);
+
+  // Blotches, drawn at every wrap offset so the tile repeats seamlessly.
+  for (let n = 0; n < 34; n++) {
+    const x = random() * size;
+    const y = random() * size;
+    const r = 18 + random() * 60;
+    const dark = random() < 0.55;
+    const alpha = blotch * (0.4 + random() * 0.6);
+    for (const dx of [-size, 0, size])
+      for (const dy of [-size, 0, size]) {
+        const g = c.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, r);
+        const tone = dark ? "0,0,0" : "255,255,255";
+        g.addColorStop(0, `rgba(${tone},${alpha})`);
+        g.addColorStop(1, `rgba(${tone},0)`);
+        c.fillStyle = g;
+        c.fillRect(x + dx - r, y + dy - r, r * 2, r * 2);
+      }
+  }
+
+  const image = c.getImageData(0, 0, size, size);
+  for (let i = 0; i < image.data.length; i += 4) {
+    const d = (random() - 0.5) * grain;
+    image.data[i] += d;
+    image.data[i + 1] += d;
+    image.data[i + 2] += d;
+  }
+  c.putImageData(image, 0, 0);
+  return finishTexture(canvas);
+}
+
+/** Seamless wood planks: staggered boards, varied tone, fine grain lines. */
+function makeWoodTexture(seed: number): THREE.CanvasTexture {
+  const size = 512;
+  const random = rng(seed);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  const c = canvas.getContext("2d")!;
+  const rows = 8;
+  const rowH = size / rows;
+  const tones = ["#c49a6c", "#b98c5d", "#caa477", "#b0835a", "#c09468", "#a97c51"];
+
+  for (let row = 0; row < rows; row++) {
+    let x = -random() * 200;
+    while (x < size) {
+      const length = 170 + random() * 220;
+      const tone = tones[Math.floor(random() * tones.length)];
+      // Draw the board, wrapping past the right edge to keep the tile seamless.
+      for (const dx of [0, -size]) {
+        c.fillStyle = tone;
+        c.fillRect(x + dx, row * rowH, length, rowH);
+        for (let g = 0; g < 7; g++) {
+          const gy = row * rowH + 4 + random() * (rowH - 8);
+          c.strokeStyle = `rgba(60,35,15,${0.05 + random() * 0.08})`;
+          c.lineWidth = 0.6 + random();
+          c.beginPath();
+          c.moveTo(x + dx, gy);
+          c.bezierCurveTo(
+            x + dx + length * 0.3, gy + (random() - 0.5) * 6,
+            x + dx + length * 0.7, gy + (random() - 0.5) * 6,
+            x + dx + length, gy,
+          );
+          c.stroke();
+        }
+        c.fillStyle = "rgba(50,30,15,0.35)";
+        c.fillRect(x + dx + length - 1, row * rowH, 1.5, rowH);
+      }
+      x += length;
+    }
+    c.fillStyle = "rgba(50,30,15,0.4)";
+    c.fillRect(0, row * rowH, size, 1.5);
+  }
+  return finishTexture(canvas);
+}
+
+/**
+ * Give a box world-scaled UVs, projected per face, so one texture has the same
+ * grain size on a 1 m pier and a 9 m wall instead of being stretched to fit.
+ */
+function boxUV<T extends THREE.BufferGeometry>(geometry: T, tileMm: number): T {
+  const pos = geometry.attributes.position;
+  const normal = geometry.attributes.normal;
+  const uv = geometry.attributes.uv;
+  for (let i = 0; i < pos.count; i++) {
+    const ax = Math.abs(normal.getX(i));
+    const ay = Math.abs(normal.getY(i));
+    const az = Math.abs(normal.getZ(i));
+    const [u, v] =
+      ax >= ay && ax >= az
+        ? [pos.getZ(i), pos.getY(i)]
+        : ay >= az
+          ? [pos.getX(i), pos.getZ(i)]
+          : [pos.getX(i), pos.getY(i)];
+    uv.setXY(i, u / tileMm, v / tileMm);
+  }
+  uv.needsUpdate = true;
+  return geometry;
+}
+
+/** Same for a flat XY geometry (slabs, the ground): UV = position / tile. */
+function planarUV<T extends THREE.BufferGeometry>(geometry: T, tileMm: number): T {
+  const pos = geometry.attributes.position;
+  const uv = geometry.attributes.uv;
+  for (let i = 0; i < pos.count; i++) uv.setXY(i, pos.getX(i) / tileMm, pos.getY(i) / tileMm);
+  uv.needsUpdate = true;
+  return geometry;
+}
+
+/** "10.5" -> "10:30 AM". */
+function formatHour(hour: number): string {
+  const minutes = Math.round(hour * 60);
+  const h = Math.floor(minutes / 60);
+  const m = minutes % 60;
+  const h12 = ((h + 11) % 12) + 1;
+  return `${h12}:${String(m).padStart(2, "0")} ${h < 12 ? "AM" : "PM"}`;
+}
+
+/**
+ * The roof: a flat slab over the building's footprint with a small overhang
+ * and a low parapet - the RCC roof these plans are drawn for.
+ *
+ * The footprint is not in the model, so it is recovered by rasterising: walls
+ * and rooms are painted onto a coarse grid, the outside is flood-filled in from
+ * the border, and whatever the flood never reached is the building. That copes
+ * with L- and U-shaped plans (a convex hull would roof over the courtyard) and
+ * with small junction gaps in the walls, because the rooms fill the interior
+ * even where the perimeter leaks. Filled cells are merged into rectangles so a
+ * large plan is a few dozen boxes, not thousands.
+ */
+function buildRoof(
+  walls: Wall[],
+  polygons: Point[][],
+  baseMm: number,
+  span: number,
+  materials: { slabTop: THREE.Material; wall: THREE.Material },
+  /** Builds a parapet by carrying one perimeter wall up past the slab. When
+   *  given, the perimeter walls are found from the footprint and extended, the
+   *  slab is drawn just inside them, and no separate parapet ring is needed. */
+  makeParapet?: (wall: Wall) => THREE.Object3D | null,
+): THREE.Group | null {
+  if (walls.length === 0 && polygons.length === 0) return null;
+  const cell = Math.min(150, Math.max(40, span / 220));
+  // No overhang: the slab edge and parapet sit flush with the outer wall face,
+  // so walls, slab edge and parapet read as one continuous surface.
+  const overhangCells = 0;
+  const parapetCells = Math.max(1, Math.round(150 / cell));
+  // Recesses open on one side (porches, entrance bays, notches) up to about
+  // 4 m across are roofed over: the footprint is morphologically closed with
+  // this radius before the outside is flooded in.
+  const closeCells = Math.max(1, Math.round(2000 / cell));
+  const pad = Math.max(overhangCells, closeCells) + 3;
+
+  const pts: Point[] = [];
+  walls.forEach((w) => pts.push(w.start, w.end));
+  polygons.forEach((poly) => pts.push(...poly));
+  const minX = Math.min(...pts.map((p) => p.x));
+  const minY = Math.min(...pts.map((p) => p.y));
+  const maxX = Math.max(...pts.map((p) => p.x));
+  const maxY = Math.max(...pts.map((p) => p.y));
+  const ox = minX - pad * cell;
+  const oy = minY - pad * cell;
+  const nx = Math.ceil((maxX - minX) / cell) + pad * 2 + 1;
+  const ny = Math.ceil((maxY - minY) / cell) + pad * 2 + 1;
+  if (nx * ny > 4_000_000) return null;
+
+  const solid = new Uint8Array(nx * ny);
+  const at = (i: number, j: number) => j * nx + i;
+  const cellCentre = (i: number, j: number): Point => ({
+    x: ox + (i + 0.5) * cell,
+    y: oy + (j + 0.5) * cell,
+  });
+  const range = (lo: number, hi: number, origin: number, n: number) => [
+    Math.max(0, Math.floor((lo - origin) / cell)),
+    Math.min(n - 1, Math.ceil((hi - origin) / cell)),
+  ];
+
+  walls.forEach((wall) => {
+    const reach = wall.thickness_mm / 2 + cell * 0.5;
+    const [i0, i1] = range(Math.min(wall.start.x, wall.end.x) - reach, Math.max(wall.start.x, wall.end.x) + reach, ox, nx);
+    const [j0, j1] = range(Math.min(wall.start.y, wall.end.y) - reach, Math.max(wall.start.y, wall.end.y) + reach, oy, ny);
+    for (let j = j0; j <= j1; j++)
+      for (let i = i0; i <= i1; i++)
+        if (distanceToSegment(cellCentre(i, j), wall.start, wall.end) <= reach) solid[at(i, j)] = 1;
+  });
+  polygons.forEach((poly) => {
+    if (poly.length < 3) return;
+    const [i0, i1] = range(Math.min(...poly.map((p) => p.x)), Math.max(...poly.map((p) => p.x)), ox, nx);
+    const [j0, j1] = range(Math.min(...poly.map((p) => p.y)), Math.max(...poly.map((p) => p.y)), oy, ny);
+    for (let j = j0; j <= j1; j++)
+      for (let i = i0; i <= i1; i++)
+        if (pointInPolygon(cellCentre(i, j), poly)) solid[at(i, j)] = 1;
+  });
+
+  /** Flood the outside in from the border, stopped by `blocker` cells. */
+  const flood = (blocker: Uint8Array) => {
+    const out = new Uint8Array(nx * ny);
+    const stack: number[] = [0];
+    out[0] = 1;
+    while (stack.length) {
+      const k = stack.pop()!;
+      const i = k % nx;
+      const j = (k - i) / nx;
+      const visit = (a: number, b: number) => {
+        if (a < 0 || b < 0 || a >= nx || b >= ny) return;
+        const n = at(a, b);
+        if (out[n] || blocker[n]) return;
+        out[n] = 1;
+        stack.push(n);
+      };
+      visit(i + 1, j);
+      visit(i - 1, j);
+      visit(i, j + 1);
+      visit(i, j - 1);
+    }
+    return out;
+  };
+
+  /** Square-window dilation (r > 0) or erosion (r < 0) of a mask. Separable,
+   *  with a running window count, so a 2 m radius costs the same as 1 cell. */
+  const morph = (mask: Uint8Array, r: number) => {
+    if (r === 0) return mask.slice();
+    const grow = r > 0;
+    const radius = Math.abs(r);
+    const window = radius * 2 + 1;
+    const pass = (src: Uint8Array, horizontal: boolean) => {
+      const dst = new Uint8Array(nx * ny);
+      const lines = horizontal ? ny : nx;
+      const len = horizontal ? nx : ny;
+      const idx = (line: number, t: number) => (horizontal ? at(t, line) : at(line, t));
+      for (let line = 0; line < lines; line++) {
+        let count = 0;
+        // Window [t - radius, t + radius]; cells past the edge count as empty.
+        for (let t = 0; t < Math.min(radius, len); t++) count += src[idx(line, t)];
+        for (let t = 0; t < len; t++) {
+          const enter = t + radius;
+          const leave = t - radius - 1;
+          if (enter < len) count += src[idx(line, enter)];
+          if (leave >= 0) count -= src[idx(line, leave)];
+          dst[idx(line, t)] = grow ? (count > 0 ? 1 : 0) : count === window ? 1 : 0;
+        }
+      }
+      return dst;
+    };
+    return pass(pass(mask, true), false);
+  };
+
+  // Footprint = what the outside cannot reach, either as drawn or after
+  // bridging gaps narrower than the closing radius (then shrunk back).
+  const plain = flood(solid);
+  const closed = flood(morph(solid, closeCells));
+  const bridged = new Uint8Array(nx * ny);
+  for (let k = 0; k < bridged.length; k++) bridged[k] = closed[k] ? 0 : 1;
+  const bridgedBack = morph(bridged, -closeCells);
+  const footprint = new Uint8Array(nx * ny);
+  const outside = new Uint8Array(nx * ny);
+  for (let k = 0; k < footprint.length; k++) {
+    footprint[k] = !plain[k] || bridgedBack[k] ? 1 : 0;
+    outside[k] = footprint[k] ? 0 : 1;
+  }
+
+  // Perimeter walls: one face of the wall looks onto the flooded outside.
+  const isOutside = (p: Point) => {
+    const i = Math.floor((p.x - ox) / cell);
+    const j = Math.floor((p.y - oy) / cell);
+    return i < 0 || j < 0 || i >= nx || j >= ny || outside[at(i, j)] === 1;
+  };
+  const perimeter = makeParapet
+    ? walls.filter((wall) => {
+        const dx = wall.end.x - wall.start.x;
+        const dy = wall.end.y - wall.start.y;
+        const length = Math.hypot(dx, dy);
+        if (length < cell * 2) return false;
+        const nxv = -dy / length;
+        const nyv = dx / length;
+        const off = wall.thickness_mm / 2 + cell * 1.5;
+        let left = 0;
+        let right = 0;
+        const samples = 9;
+        for (let k = 1; k <= samples; k++) {
+          const t = k / (samples + 1);
+          const px = wall.start.x + dx * t;
+          const py = wall.start.y + dy * t;
+          if (isOutside({ x: px + nxv * off, y: py + nyv * off })) left++;
+          if (isOutside({ x: px - nxv * off, y: py - nyv * off })) right++;
+        }
+        return Math.max(left, right) >= samples * 0.5;
+      })
+    : [];
+  const wallsFormParapet = perimeter.length > 0;
+
+  const slab = wallsFormParapet
+    ? morph(footprint, -1)
+    : overhangCells > 0
+      ? morph(footprint, overhangCells)
+      : footprint;
+  const inner = morph(slab, -parapetCells);
+  const ring = new Uint8Array(nx * ny);
+  for (let k = 0; k < ring.length; k++) ring[k] = slab[k] && !inner[k] ? 1 : 0;
+
+  // Where the roof edge has no perimeter wall under it (the open mouth of a
+  // porch), the parapet is built from the ring instead, so it runs unbroken.
+  if (wallsFormParapet) {
+    perimeter.forEach((wall) => {
+      const reach = wall.thickness_mm / 2 + cell * 2;
+      const [i0, i1] = range(Math.min(wall.start.x, wall.end.x) - reach, Math.max(wall.start.x, wall.end.x) + reach, ox, nx);
+      const [j0, j1] = range(Math.min(wall.start.y, wall.end.y) - reach, Math.max(wall.start.y, wall.end.y) + reach, oy, ny);
+      for (let j = j0; j <= j1; j++)
+        for (let i = i0; i <= i1; i++)
+          if (distanceToSegment(cellCentre(i, j), wall.start, wall.end) <= reach) ring[at(i, j)] = 0;
+    });
+  }
+
+  /** Merge filled cells into rectangles: runs per row, extended down while the
+   *  next row has the identical run. */
+  const rectangles = (mask: Uint8Array) => {
+    const done: { i0: number; i1: number; j0: number; j1: number }[] = [];
+    let open = new Map<string, { i0: number; i1: number; j0: number; j1: number }>();
+    for (let j = 0; j <= ny; j++) {
+      const next = new Map<string, { i0: number; i1: number; j0: number; j1: number }>();
+      if (j < ny) {
+        let i = 0;
+        while (i < nx) {
+          if (!mask[at(i, j)]) {
+            i++;
+            continue;
+          }
+          const start = i;
+          while (i < nx && mask[at(i, j)]) i++;
+          const key = `${start},${i}`;
+          const prev = open.get(key);
+          if (prev) {
+            prev.j1 = j + 1;
+            next.set(key, prev);
+            open.delete(key);
+          } else next.set(key, { i0: start, i1: i, j0: j, j1: j + 1 });
+        }
+      }
+      open.forEach((r) => done.push(r));
+      open = next;
+    }
+    return done;
+  };
+
+  const group = new THREE.Group();
+  const addSlab = (
+    mask: Uint8Array,
+    bottom: number,
+    height: number,
+    material: THREE.Material | THREE.Material[],
+  ) => {
+    rectangles(mask).forEach((r) => {
+      const w = (r.i1 - r.i0) * cell;
+      const d = (r.j1 - r.j0) * cell;
+      const mesh = new THREE.Mesh(boxUV(new THREE.BoxGeometry(w, height, d), 2400), material);
+      mesh.position.set(
+        ox + ((r.i0 + r.i1) / 2) * cell,
+        bottom + height / 2,
+        -(oy + ((r.j0 + r.j1) / 2) * cell),
+      );
+      mesh.castShadow = true;
+      mesh.receiveShadow = true;
+      group.add(mesh);
+    });
+  };
+
+  const slabThickness = 180;
+  // Box faces are +x, -x, +y, -y, +z, -z: concrete on top, wall finish on the
+  // edges so the slab does not show as a band between wall and parapet.
+  const w = materials.wall;
+  addSlab(slab, baseMm, slabThickness, [w, w, materials.slabTop, w, w, w]);
+  perimeter.forEach((wall) => {
+    const parapet = makeParapet!(wall);
+    if (parapet) group.add(parapet);
+  });
+  addSlab(ring, baseMm + slabThickness, 600, w);
+  return group;
+}
 
 /**
  * A text label painted onto a surface, not floating in front of it.
@@ -45,8 +472,7 @@ const BG = 0x0a0c10;
  *
  * So room names are drawn flat on the slab and opening tags flat on the wall
  * face, each offset by a millimetre or two to avoid z-fighting with the surface
- * they sit on. The plate is dark because the scene is: a white chip on a black
- * stage is a row of headlights.
+ * they sit on. The plate is light, with dark text, to sit in a daylit scene.
  */
 function makeSurfaceLabel(
   lines: string[],
@@ -72,8 +498,8 @@ function makeSurfaceLabel(
   c.textBaseline = "top";
   c.textAlign = "center";
 
-  c.fillStyle = "rgba(10,13,18,0.80)";
-  c.strokeStyle = "rgba(255,255,255,0.16)";
+  c.fillStyle = "rgba(255,255,255,0.92)";
+  c.strokeStyle = "rgba(15,23,42,0.14)";
   c.lineWidth = 2;
   c.beginPath();
   c.roundRect(1, 1, w - 2, h - 2, 14);
@@ -98,6 +524,11 @@ function makeSurfaceLabel(
       depthWrite: false,
       side: THREE.FrontSide,
       fog: false,
+      // Pull labels towards the camera in depth so they never flicker
+      // against the wall or floor they lie on, even from far away.
+      polygonOffset: true,
+      polygonOffsetFactor: -2,
+      polygonOffsetUnits: -4,
     }),
   );
   return mesh;
@@ -119,8 +550,8 @@ function makeContactShadow(width: number, depth: number): THREE.Mesh {
     size / 2,
     size / 2,
   );
-  gradient.addColorStop(0, "rgba(0,0,0,0.55)");
-  gradient.addColorStop(0.55, "rgba(0,0,0,0.28)");
+  gradient.addColorStop(0, "rgba(40,50,30,0.28)");
+  gradient.addColorStop(0.55, "rgba(40,50,30,0.12)");
   gradient.addColorStop(1, "rgba(0,0,0,0)");
   c.fillStyle = gradient;
   c.fillRect(0, 0, size, size);
@@ -142,6 +573,40 @@ function makeContactShadow(width: number, depth: number): THREE.Mesh {
 export default function Viewer3D({ model }: Props) {
   const mountRef = useRef<HTMLDivElement>(null);
   const viewRef = useRef<((preset: ViewPreset) => void) | null>(null);
+  const roofRef = useRef<THREE.Object3D | null>(null);
+  const [showRoof, setShowRoof] = useState(true);
+  const showRoofRef = useRef(showRoof);
+  showRoofRef.current = showRoof;
+
+  useEffect(() => {
+    if (roofRef.current) roofRef.current.visible = showRoof;
+  }, [showRoof]);
+
+  // Time of day, 6:00 (sunrise) to 18:00 (sunset).
+  const sunRef = useRef<((hour: number) => void) | null>(null);
+  const [hour, setHour] = useState(10);
+  const hourRef = useRef(hour);
+  hourRef.current = hour;
+  const [playing, setPlaying] = useState(false);
+
+  useEffect(() => {
+    sunRef.current?.(hour);
+  }, [hour]);
+
+  useEffect(() => {
+    if (!playing) return;
+    const id = setInterval(() => {
+      setHour((h) => {
+        const next = h + 0.05;
+        if (next >= 18) {
+          setPlaying(false);
+          return 18;
+        }
+        return next;
+      });
+    }, 40);
+    return () => clearInterval(id);
+  }, [playing]);
 
   useEffect(() => {
     const mount = mountRef.current;
@@ -151,7 +616,9 @@ export default function Viewer3D({ model }: Props) {
     let height = mount.clientHeight || 600;
 
     const scene = new THREE.Scene();
-    scene.background = new THREE.Color(BG);
+    const backdrop = makeBackdrop();
+    scene.background = backdrop;
+    const disposables: { dispose(): void }[] = [backdrop];
 
     const bounds = modelBounds(model);
     const spanX = Math.max(bounds.maxX - bounds.minX, 1);
@@ -170,7 +637,7 @@ export default function Viewer3D({ model }: Props) {
       -(bounds.minY + bounds.maxY) / 2,
     );
 
-    scene.fog = new THREE.Fog(BG, span * 1.9, span * 6);
+    scene.fog = new THREE.Fog(HORIZON, span * 2.2, span * 6);
 
     const camera = new THREE.PerspectiveCamera(
       42,
@@ -182,16 +649,77 @@ export default function Viewer3D({ model }: Props) {
     const renderer = new THREE.WebGLRenderer({ antialias: true });
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     renderer.setSize(width, height);
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 0.92;
+    renderer.shadowMap.enabled = true;
+    renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     mount.appendChild(renderer.domElement);
 
-    scene.add(new THREE.AmbientLight(0xffffff, 0.5));
-    scene.add(new THREE.HemisphereLight(0xa8c0ff, 0x141820, 0.55));
-    const key = new THREE.DirectionalLight(0xfff6e8, 1.0);
-    key.position.set(1, 2, 1.4).multiplyScalar(span);
-    scene.add(key);
-    const fill = new THREE.DirectionalLight(0x8fb0ff, 0.32);
-    fill.position.set(-1, 0.6, -1).multiplyScalar(span);
+    // Soft image-based light: what gives materials believable shading and
+    // the glass its reflections.
+    const pmrem = new THREE.PMREMGenerator(renderer);
+    const room = new RoomEnvironment();
+    const environment = pmrem.fromScene(room, 0.04).texture;
+    scene.environment = environment;
+    disposables.push(environment, pmrem, room);
+
+    const hemi = new THREE.HemisphereLight(0xf2f3f5, 0xb5aa98, 1);
+    scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xfff5e6, 3);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(2048, 2048);
+    const reach = span * 1.6;
+    Object.assign(sun.shadow.camera, {
+      left: -reach,
+      right: reach,
+      top: reach,
+      bottom: -reach,
+      near: span * 0.1,
+      far: span * 6,
+    });
+    sun.shadow.camera.updateProjectionMatrix();
+    sun.shadow.bias = -0.0004;
+    sun.shadow.normalBias = span / 1500;
+    scene.add(sun, sun.target);
+    const fill = new THREE.DirectionalLight(0xdfe8f5, 0.35);
+    fill.position.set(centre.x - span, span * 0.8, centre.z - span);
     scene.add(fill);
+
+    /**
+     * Put the sun where it is at a given hour. North is up the drawing, so the
+     * sun rises in the east (+x), crosses the south (+z, the bottom of the
+     * plan) at noon and sets in the west. Low sun is warm and weak; high sun
+     * is white and strong, and the sky light follows it.
+     */
+    const warmSun = new THREE.Color(0xff9d5c);
+    const noonSun = new THREE.Color(0xfff6ea);
+    const warmSky = new THREE.Color(0xffd6b3);
+    const noonSky = new THREE.Color(0xf2f3f5);
+    const maxElevation = THREE.MathUtils.degToRad(68);
+    const setSunHour = (h: number) => {
+      const t = THREE.MathUtils.clamp((h - 6) / 12, 0, 1);
+      const arc = t * Math.PI;
+      const elevation = Math.max(THREE.MathUtils.degToRad(4), maxElevation * Math.sin(arc));
+      const hx = Math.cos(arc);
+      const hz = Math.sin(arc) * 0.55;
+      const hl = Math.hypot(hx, hz) || 1;
+      const dir = new THREE.Vector3(
+        (hx / hl) * Math.cos(elevation),
+        Math.sin(elevation),
+        (hz / hl) * Math.cos(elevation),
+      );
+      sun.position.copy(centre).addScaledVector(dir, span * 2.5);
+      sun.target.position.copy(centre);
+      sun.target.updateMatrixWorld();
+      const k = Math.sin(elevation) / Math.sin(maxElevation);
+      sun.color.copy(warmSun).lerp(noonSun, Math.pow(k, 0.6));
+      sun.intensity = 1.2 + 2.3 * k;
+      hemi.color.copy(warmSky).lerp(noonSky, k);
+      hemi.intensity = 0.4 + 0.35 * k;
+      scene.environmentIntensity = 0.1 + 0.18 * k;
+    };
+    setSunHour(hourRef.current);
+    sunRef.current = setSunHour;
 
     const group = new THREE.Group();
 
@@ -222,46 +750,71 @@ export default function Viewer3D({ model }: Props) {
      * ---------------------------------------------------------------- */
     const floorY = groundLevel;
 
+    const groundTexture = makeSurfaceTexture("#bcb6ab", { grain: 14, blotch: 0.025, seed: 7 });
+    disposables.push(groundTexture);
     const ground = new THREE.Mesh(
-      new THREE.PlaneGeometry(span * 12, span * 12),
-      new THREE.MeshBasicMaterial({ color: 0x0c0f14 }),
+      planarUV(new THREE.PlaneGeometry(span * 12, span * 12), 9000),
+      new THREE.MeshStandardMaterial({ map: groundTexture, roughness: 1 }),
     );
+    ground.receiveShadow = true;
     ground.rotation.x = -Math.PI / 2;
     ground.position.set(centre.x, floorY - 3, centre.z);
     scene.add(ground);
 
-    const grid = new THREE.GridHelper(span * 4, 40, 0x2f3a4a, 0x1b2029);
-    grid.position.set(centre.x, floorY - 1, centre.z);
-    scene.add(grid);
 
     const shadow = makeContactShadow(spanX, spanY);
     shadow.position.set(centre.x, floorY + 1, centre.z);
     scene.add(shadow);
 
-    const externalMaterial = new THREE.MeshLambertMaterial({ color: 0xd9d4c8 });
-    const internalMaterial = new THREE.MeshLambertMaterial({ color: 0xa9a79f });
-    const doorMaterial = new THREE.MeshLambertMaterial({
-      color: 0x9c6134,
+    // Real-world finishes: painted plaster outside, white plaster inside, grey
+    // cast concrete on the roof, timber floors and doors.
+    const plaster = makeSurfaceTexture("#efebe4", { grain: 8, blotch: 0.018, seed: 1 });
+    const innerPlaster = makeSurfaceTexture("#ece6dc", { grain: 8, blotch: 0.03, seed: 2 });
+    const concrete = makeSurfaceTexture("#8e8b86", { grain: 18, blotch: 0.035, seed: 3 });
+    const lightConcrete = makeSurfaceTexture("#bdb8b0", { grain: 14, blotch: 0.03, seed: 4 });
+    const wood = makeWoodTexture(5);
+    const doorWood = makeWoodTexture(6);
+    disposables.push(plaster, innerPlaster, concrete, lightConcrete, wood, doorWood);
+
+    const externalMaterial = new THREE.MeshStandardMaterial({
+      map: plaster,
+      roughness: 0.95,
+    });
+    const internalMaterial = new THREE.MeshStandardMaterial({
+      map: innerPlaster,
+      roughness: 0.95,
+    });
+    const roofMaterials = {
+      slabTop: new THREE.MeshStandardMaterial({ map: concrete, roughness: 0.92 }),
+      wall: externalMaterial,
+    };
+    const doorMaterial = new THREE.MeshStandardMaterial({
+      map: doorWood,
+      color: 0x8a6448,
+      roughness: 0.55,
       transparent: true,
       opacity: 0.95,
     });
-    const windowMaterial = new THREE.MeshLambertMaterial({
-      color: 0x7dd3fc,
+    const windowMaterial = new THREE.MeshStandardMaterial({
+      color: 0x8fb1c2,
+      roughness: 0.04,
+      metalness: 0.3,
       transparent: true,
       opacity: 0.5,
+      envMapIntensity: 2,
     });
     // A ventilator is a louvre light, not glass - opaque enough to read as a
     // separate thing from the window below it, and tinted so the high sill is
     // obvious at a glance in the toilets and kitchen.
-    const ventilatorMaterial = new THREE.MeshLambertMaterial({
-      color: 0xc4b5fd,
+    const ventilatorMaterial = new THREE.MeshStandardMaterial({
+      color: 0xb8c3c9,
       transparent: true,
       opacity: 0.75,
     });
     // A cased opening has no leaf at all. Rendering it nearly invisible is the
     // honest depiction: there is a hole in the wall and nothing in it.
-    const casedOpeningMaterial = new THREE.MeshLambertMaterial({
-      color: 0x86efac,
+    const casedOpeningMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
       transparent: true,
       opacity: 0.22,
     });
@@ -273,20 +826,18 @@ export default function Viewer3D({ model }: Props) {
           : kind === "opening"
             ? casedOpeningMaterial
             : windowMaterial;
-    // Label colours are the dark-theme variants of the 2D palette: same hues,
-    // lifted until they carry on a near-black plate.
+    // Label colours match the 2D palette, dark enough to read on a light plate.
     const openingLabelFor = (kind: string) =>
       kind === "door"
-        ? { name: "Door", colour: "#fca5a5" }
+        ? { name: "Door", colour: "#b91c1c" }
         : kind === "ventilator"
-          ? { name: "Ventilator", colour: "#c4b5fd" }
+          ? { name: "Ventilator", colour: "#6d28d9" }
           : kind === "opening"
-            ? { name: "Opening", colour: "#6ee7b7" }
-            : { name: "Window", colour: "#7dd3fc" };
-    const floorMaterial = new THREE.MeshLambertMaterial({
-      color: 0x3a465c,
-      transparent: true,
-      opacity: 0.85,
+            ? { name: "Opening", colour: "#047857" }
+            : { name: "Window", colour: "#0369a1" };
+    const floorMaterial = new THREE.MeshStandardMaterial({
+      map: wood,
+      roughness: 0.6,
       side: THREE.DoubleSide,
     });
 
@@ -302,7 +853,10 @@ export default function Viewer3D({ model }: Props) {
       const runLength = toMm - fromMm;
       const boxHeight = topMm - bottomMm;
       if (runLength <= 1 || boxHeight <= 1) return;
-      const geometry = new THREE.BoxGeometry(runLength, boxHeight, wall.thickness_mm);
+      const geometry = boxUV(
+        new THREE.BoxGeometry(runLength, boxHeight, wall.thickness_mm),
+        1600,
+      );
       const mesh = new THREE.Mesh(geometry, material);
       const dir = wallDirection(wall);
       const midAlong = (fromMm + toMm) / 2;
@@ -313,6 +867,10 @@ export default function Viewer3D({ model }: Props) {
       group.add(mesh);
     };
 
+    /** Openings drawn whole, i.e. not overlapping an earlier one. Only these
+     *  get a tag, so two tags never sit in the same spot. */
+    const labelled = new Set<string>();
+
     model.walls.forEach((wall) => {
       const material = wall.is_external ? externalMaterial : internalMaterial;
       const total = wallLength(wall);
@@ -321,30 +879,37 @@ export default function Viewer3D({ model }: Props) {
         .sort((a, b) => a.distance_along_mm - b.distance_along_mm);
 
       // Pier between openings, then lintel above and sill below each opening.
+      // Detection sometimes reports two openings that overlap on one wall.
+      // Drawing both puts two panels and two lintels in the same space, and
+      // their coplanar faces flicker (z-fighting). So each opening is clipped
+      // to the stretch not already used by the one before it, and an opening
+      // that is entirely swallowed is not drawn or labelled at all.
       let cursor = 0;
       openings.forEach((opening) => {
-        const from = opening.distance_along_mm - opening.width_mm / 2;
-        const to = opening.distance_along_mm + opening.width_mm / 2;
-        addBox(wall, cursor, Math.max(cursor, from), 0, wall.height_mm, material);
+        const from = Math.max(0, opening.distance_along_mm - opening.width_mm / 2);
+        const to = Math.min(total, opening.distance_along_mm + opening.width_mm / 2);
+        const start = Math.max(from, cursor);
+        if (to - start <= 1) return;
+        if (start === from) labelled.add(opening.id);
+        addBox(wall, cursor, start, 0, wall.height_mm, material);
         if (opening.sill_mm > 0) {
-          addBox(wall, from, to, 0, opening.sill_mm, material);
+          addBox(wall, start, to, 0, opening.sill_mm, material);
         }
         const head = opening.sill_mm + opening.height_mm;
         if (head < wall.height_mm) {
-          addBox(wall, from, to, head, wall.height_mm, material);
+          addBox(wall, start, to, head, wall.height_mm, material);
         }
-        addOpeningPanel(wall, opening, from, to);
-        cursor = Math.max(cursor, to);
+        addOpeningPanel(wall, opening, start, to);
+        cursor = to;
       });
       addBox(wall, cursor, total, 0, wall.height_mm, material);
     });
 
     function addOpeningPanel(wall: Wall, opening: Opening, from: number, to: number) {
       const material = openingMaterialFor(opening.kind);
-      const geometry = new THREE.BoxGeometry(
-        to - from,
-        opening.height_mm,
-        Math.min(60, wall.thickness_mm * 0.5),
+      const geometry = boxUV(
+        new THREE.BoxGeometry(to - from, opening.height_mm, Math.min(60, wall.thickness_mm * 0.5)),
+        4000,
       );
       const mesh = new THREE.Mesh(geometry, material);
       const dir = wallDirection(wall);
@@ -384,7 +949,7 @@ export default function Viewer3D({ model }: Props) {
       shape.moveTo(polygon[0].x, polygon[0].y);
       polygon.slice(1).forEach((p) => shape.lineTo(p.x, p.y));
       shape.closePath();
-      const mesh = new THREE.Mesh(new THREE.ShapeGeometry(shape), material);
+      const mesh = new THREE.Mesh(planarUV(new THREE.ShapeGeometry(shape), 2400), material);
       mesh.rotation.x = -Math.PI / 2;
       mesh.position.y = elevationMm;
       return mesh;
@@ -414,7 +979,7 @@ export default function Viewer3D({ model }: Props) {
       );
       const label = makeSurfaceLabel(
         [space.name, `${(polygonArea(space.polygon) / 1e6).toFixed(1)} m²`],
-        space.confidence < 0.5 ? "#fbbf24" : "#e9edf3",
+        space.confidence < 0.5 ? "#b45309" : "#1f2937",
         labelWidth,
       );
       label.rotation.x = -Math.PI / 2;
@@ -425,6 +990,7 @@ export default function Viewer3D({ model }: Props) {
 
     // Door and window tags, so openings are identifiable without counting panes.
     model.openings.forEach((opening) => {
+      if (!labelled.has(opening.id)) return;
       const wall = model.walls.find((w) => w.id === opening.wall_id);
       if (!wall) return;
       const dir = wallDirection(wall);
@@ -494,7 +1060,10 @@ export default function Viewer3D({ model }: Props) {
      * a straight flight - and consecutive flights run in opposite directions
      * with the footprint's short axis shared between them.
      */
-    const stairMaterial = new THREE.MeshLambertMaterial({ color: 0x8e97a6 });
+    const stairMaterial = new THREE.MeshStandardMaterial({
+      map: lightConcrete,
+      roughness: 0.85,
+    });
     (model.stairs ?? []).forEach((stair) => {
       if (stair.polygon.length < 3 || stair.tread_count < 1) return;
       const xs = stair.polygon.map((p) => p.x);
@@ -527,10 +1096,9 @@ export default function Viewer3D({ model }: Props) {
         // Each tread is the solid mass below it, so the flight reads as a stair
         // and not as a row of floating slabs.
         const top = (n + 1) * stair.rise_mm;
-        const geometry = new THREE.BoxGeometry(
-          alongX ? going : flightWidth,
-          top,
-          alongX ? flightWidth : going,
+        const geometry = boxUV(
+          new THREE.BoxGeometry(alongX ? going : flightWidth, top, alongX ? flightWidth : going),
+          1200,
         );
         const mesh = new THREE.Mesh(geometry, stairMaterial);
         const acrossCentre = (flight + 0.5) * flightWidth;
@@ -542,7 +1110,7 @@ export default function Viewer3D({ model }: Props) {
 
       const label = makeSurfaceLabel(
         ["Stair", `${stair.tread_count} risers`],
-        "#cbd5e1",
+        "#334155",
         Math.min(Math.max(across * 0.6, 900), 2600),
       );
       label.rotation.x = -Math.PI / 2;
@@ -558,8 +1126,9 @@ export default function Viewer3D({ model }: Props) {
     // Chajjas. Flat plates at the opening head, on the outward face - the same
     // slabs the writer emits as IfcCovering. Drawn last and thin so they read as
     // shading over the openings rather than as another storey.
-    const chajjaMaterial = new THREE.MeshLambertMaterial({
-      color: 0xbdb8ab,
+    const chajjaMaterial = new THREE.MeshStandardMaterial({
+      map: lightConcrete,
+      roughness: 0.9,
       side: THREE.DoubleSide,
     });
     (model.coverings ?? []).forEach((covering) => {
@@ -574,7 +1143,63 @@ export default function Viewer3D({ model }: Props) {
       );
     });
 
+    // Real shadows for solid geometry; labels and glass neither cast nor block.
+    group.traverse((child) => {
+      if (!(child instanceof THREE.Mesh)) return;
+      if (child.material instanceof THREE.MeshBasicMaterial) return;
+      const glass = (child.material as THREE.Material).transparent;
+      child.castShadow = !glass;
+      child.receiveShadow = true;
+    });
     scene.add(group);
+
+    // The roof sits on the top storey, at the height of its tallest wall.
+    const top = model.storeys?.[model.storeys.length - 1];
+    const onTop = <T extends { storey_id?: string }>(items: T[]) => {
+      if (!top || (model.storeys?.length ?? 0) < 2) return items;
+      const mine = items.filter((item) => item.storey_id === top.id);
+      return mine.length ? mine : items;
+    };
+    const roofWalls = onTop(model.walls);
+    const roofSpaces = onTop(model.spaces);
+    const roofBase =
+      (roofWalls[0] ? baseOf(roofWalls[0]) : groundLevel) +
+      (roofWalls.length
+        ? Math.max(...roofWalls.map((w) => w.height_mm))
+        : model.storey.height_mm);
+    const roof = buildRoof(
+      roofWalls,
+      roofSpaces.map((s) => s.polygon),
+      roofBase,
+      span,
+      roofMaterials,
+      // The parapet is each perimeter wall carried up past the slab: same
+      // centreline, thickness and finish, so wall and parapet are one surface.
+      (wall) => {
+        const length = wallLength(wall);
+        if (length < 1) return null;
+        const rise = 180 + 600;
+        // Run half a thickness past each end so corners close without a notch.
+        const mesh = new THREE.Mesh(
+          boxUV(new THREE.BoxGeometry(length + wall.thickness_mm, rise, wall.thickness_mm), 1600),
+          externalMaterial,
+        );
+        const dir = wallDirection(wall);
+        mesh.position.set(
+          wall.start.x + (dir.x * length) / 2,
+          roofBase + rise / 2,
+          -(wall.start.y + (dir.y * length) / 2),
+        );
+        mesh.rotation.y = -Math.atan2(dir.y, dir.x);
+        mesh.castShadow = mesh.receiveShadow = true;
+        return mesh;
+      },
+    );
+    if (roof) {
+      roof.visible = showRoofRef.current;
+      scene.add(roof);
+      roofRef.current = roof;
+    }
 
     /* ---------------------------------------------------------------- *
      * Orbit.
@@ -598,13 +1223,22 @@ export default function Viewer3D({ model }: Props) {
      *    above the ground plane, so the building stays planted on the grid at
      *    every zoom.
      * ---------------------------------------------------------------- */
-    const pivot = new THREE.Vector3(
-      centre.x,
-      floorY + buildingHeight * 0.38,
-      centre.z,
-    );
+    // Aim at the middle of the whole building, roof included, so it sits in the
+    // centre of the frame.
+    const roofTop = roof ? roofBase + 780 : floorY + buildingHeight;
+    const pivot = new THREE.Vector3(centre.x, (floorY + roofTop) / 2, centre.z);
 
-    const state = { azimuth: Math.PI * 0.75, elevation: 0.6, radius: span * 1.7 };
+    // Default view: from the front (bottom of the drawing), turned slightly to
+    // show a second face, at a low, eye-level-ish angle.
+    // The distance is the one that fits the building's bounding sphere in the
+    // narrower of the two fields of view, so a long thin plan is framed as
+    // tightly as a square one.
+    const sphere = 0.5 * Math.hypot(spanX, spanY, roofTop - floorY);
+    const halfV = THREE.MathUtils.degToRad(camera.fov / 2);
+    const halfH = Math.atan(Math.tan(halfV) * camera.aspect);
+    const fit = (sphere / Math.sin(Math.min(halfV, halfH))) * 0.98;
+    const HOME = { azimuth: Math.PI / 2 + 0.42, elevation: 0.3, radius: fit };
+    const state = { ...HOME };
     const target = { ...state };
     let dragging = false;
     let last = { x: 0, y: 0 };
@@ -625,16 +1259,14 @@ export default function Viewer3D({ model }: Props) {
 
     const setView = (preset: ViewPreset) => {
       if (preset === "iso") {
-        target.azimuth = Math.PI * 0.75;
-        target.elevation = 0.6;
-        target.radius = span * 1.7;
+        Object.assign(target, HOME);
       } else if (preset === "top") {
         target.azimuth = Math.PI * 1.5;
         target.elevation = 1.45;
         target.radius = span * 1.5;
       } else {
-        target.azimuth = Math.PI * 1.5;
-        target.elevation = 0.14;
+        target.azimuth = Math.PI / 2;
+        target.elevation = 0.12;
         target.radius = span * 1.8;
       }
     };
@@ -700,6 +1332,9 @@ export default function Viewer3D({ model }: Props) {
       cancelAnimationFrame(frame);
       observer.disconnect();
       viewRef.current = null;
+      roofRef.current = null;
+      sunRef.current = null;
+      disposables.forEach((d) => d.dispose());
       element.removeEventListener("pointerdown", onDown);
       window.removeEventListener("pointerup", onUp);
       window.removeEventListener("pointermove", onMove);
@@ -724,6 +1359,58 @@ export default function Viewer3D({ model }: Props) {
         </button>
         <button type="button" onClick={() => viewRef.current?.("front")}>
           Front
+        </button>
+        <span className="hud-sep" aria-hidden="true" />
+        <button
+          type="button"
+          className={showRoof ? "on" : ""}
+          aria-pressed={showRoof}
+          onClick={() => setShowRoof((v) => !v)}
+        >
+          {showRoof ? "Hide roof" : "Show roof"}
+        </button>
+      </div>
+      <div className="hud sun-panel">
+        <div className="sun-head">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" stroke="currentColor" strokeWidth="2" />
+            <path
+              d="M12 2v2m0 16v2M4.9 4.9l1.4 1.4m11.4 11.4 1.4 1.4M2 12h2m16 0h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"
+              stroke="currentColor"
+              strokeWidth="2"
+              strokeLinecap="round"
+            />
+          </svg>
+          <span>Sunlight</span>
+          <span className="sun-time mono">{formatHour(hour)}</span>
+        </div>
+        <input
+          type="range"
+          className="sun-slider"
+          min={6}
+          max={18}
+          step={0.25}
+          value={hour}
+          aria-label="Time of day"
+          onChange={(event) => {
+            setPlaying(false);
+            setHour(Number(event.target.value));
+          }}
+        />
+        <div className="sun-scale">
+          <span>Sunrise</span>
+          <span>Noon</span>
+          <span>Sunset</span>
+        </div>
+        <button
+          type="button"
+          className="sun-play"
+          onClick={() => {
+            if (!playing && hour >= 18) setHour(6);
+            setPlaying((p) => !p);
+          }}
+        >
+          {playing ? "Pause" : "Play morning → evening"}
         </button>
       </div>
       <p className="hud-hint">drag to orbit · scroll to zoom</p>

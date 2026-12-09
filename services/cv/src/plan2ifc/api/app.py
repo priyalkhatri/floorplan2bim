@@ -54,7 +54,7 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(
-    title="BuildFlow plan2ifc",
+    title="Floorplan2BIM API",
     version=__version__,
     description="Turn a 2D floor plan into an editable IFC4 BIM model.",
     lifespan=lifespan,

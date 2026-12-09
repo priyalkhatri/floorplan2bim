@@ -1,4 +1,4 @@
-# plan2ifc — 2D floor plan → 3D BIM
+# Floorplan2BIM — 2D floor plan → 3D BIM
 
 A floor plan image goes in. A valid, editable **IFC4** building model comes out —
 walls with centrelines and thickness, doors and windows hosted _in_ those walls,
@@ -71,5 +71,23 @@ One-shot, no server:
 python -m plan2ifc convert my-plan.jpg -o out/
 # → out/my-plan.ifc  +  out/debug/*.png  (one render per stage)
 ```
+
+---
+
+## Deploying
+
+The two parts deploy separately.
+
+**Conversion API (`services/cv`) — a Docker host such as Render.** It cannot run
+on Vercel: it needs Tesseract, ~640 MB of Python libraries, background job
+threads and a persistent disk. `render.yaml` at the repo root sets it up as a
+Render Blueprint (Docker web service + 1 GB disk at `/data`). After the first
+deploy, set `P2I_CORS_ORIGINS` to the web app's URL. Railway, Fly.io or Cloud
+Run work the same way with the existing `services/cv/Dockerfile`.
+
+**Web app (`apps/web`) — Vercel.** Import the repo, set **Root Directory** to
+`apps/web`, and set `NEXT_PUBLIC_API_BASE` to the API's public HTTPS URL. It is
+read at build time, so redeploy after changing it. Uploads go from the browser
+straight to the API, so Vercel's request-size limit does not apply.
 
 ---

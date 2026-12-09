@@ -9,14 +9,13 @@ import Converting from "../components/Converting";
 import PlanCanvas from "../components/PlanCanvas";
 import ReviewPanel from "../components/ReviewPanel";
 import Viewer3D from "../components/Viewer3D";
-import { JobStatus, PipelineView, UploadPanel } from "../components/Panels";
+import { JobStatus, UploadPanel } from "../components/Panels";
 
-type Tab = "plan" | "model" | "pipeline";
+type Tab = "plan" | "model";
 
 const TABS: { id: Tab; label: string }[] = [
-  { id: "plan", label: "Plan" },
   { id: "model", label: "3D Model" },
-  { id: "pipeline", label: "Pipeline" },
+  { id: "plan", label: "Plan & Review" },
 ];
 
 export default function Home() {
@@ -91,7 +90,7 @@ export default function Home() {
         )}
 
         <div className="bar-right">
-          {job && <JobStatus job={job} />}
+          {job && job.status !== "done" && <JobStatus job={job} />}
           {result?.ifc_file && !converting && (
             <a className="primary button" href={api.ifcUrl(job!.id)}>
               <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
@@ -117,8 +116,32 @@ export default function Home() {
 
       <div className="stage">
         {!job && (
-          <div className="stage-center">
-            <div style={{ width: "min(640px, 100%)" }}>
+          <div className="landing">
+            <div className="landing-copy fade-in">
+              <span className="eyebrow">Floor plan → IFC4 BIM</span>
+              <h1>
+                Turn any floor plan into a <em>3D building</em>
+              </h1>
+              <p className="lede">
+                Upload a drawing and get back a valid, editable IFC4 model —
+                walls, doors, windows, rooms and a roof, at real-world scale.
+              </p>
+              <ul className="features">
+                <li>
+                  <b>Walls &amp; openings</b>
+                  <span>Doors and windows hosted in their walls</span>
+                </li>
+                <li>
+                  <b>Rooms with areas</b>
+                  <span>Named spaces read straight off the drawing</span>
+                </li>
+                <li>
+                  <b>IFC4 export</b>
+                  <span>Opens in Revit, ArchiCAD, BlenderBIM and more</span>
+                </li>
+              </ul>
+            </div>
+            <div className="landing-upload">
               {health?.capabilities.ocr === false && (
                 <div className="notice">
                   <h3>Tesseract OCR is not installed</h3>
@@ -190,16 +213,6 @@ export default function Home() {
 
         {model && !converting && tab === "model" && <Viewer3D model={model} />}
 
-        {model && !converting && tab === "pipeline" && result && (
-          <div className="stage-scroll">
-            <PipelineView
-              jobId={job!.id}
-              images={result.debug_images}
-              stages={result.stages}
-              fingerprint={result.settings_fingerprint}
-            />
-          </div>
-        )}
       </div>
     </div>
   );

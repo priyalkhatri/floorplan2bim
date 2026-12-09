@@ -6,7 +6,7 @@ services:
   cv:
     build:
       context: ./services/cv
-    image: buildflow/plan2ifc-cv:0.1.0
+    image: floorplan2bim/cv:0.1.0
     environment:
       P2I_DATA_DIR: /data
       P2I_DATABASE_URL: sqlite:////data/plan2ifc.db
@@ -29,7 +29,7 @@ services:
       context: ./apps/web
       args:
         NEXT_PUBLIC_API_BASE: http://localhost:8000
-    image: buildflow/plan2ifc-web:0.1.0
+    image: floorplan2bim/web:0.1.0
     environment:
       NEXT_PUBLIC_API_BASE: http://localhost:8000
     ports:

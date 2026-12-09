@@ -12,7 +12,7 @@ license = { text = "Proprietary" }
 
 dependencies = [
   "numpy>=1.26",
-  "opencv-python-headless>=4.9",
+  "opencv-python-headless>=4.9,<5",  # 5.x changed HoughLinesP output shape
   "scikit-image>=0.22",
   "scipy>=1.11",
   "pydantic>=2.6",

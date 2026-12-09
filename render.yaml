@@ -1,0 +1,31 @@
+# Render Blueprint for the conversion API (services/cv).
+#
+# The web app (apps/web) deploys to Vercel; this service cannot, because it
+# needs Tesseract, ~640 MB of Python libraries, background job threads and a
+# persistent disk. See "Deploying" in README.md.
+#
+# After the first deploy, set P2I_CORS_ORIGINS to the Vercel URL of the web
+# app (comma-separate several), e.g. https://floorplan2bim.vercel.app
+services:
+  - type: web
+    name: floorplan2bim-api
+    runtime: docker
+    rootDir: services/cv
+    dockerfilePath: ./Dockerfile
+    plan: starter # persistent disks need a paid plan
+    healthCheckPath: /api/health
+    envVars:
+      - key: P2I_CORS_ORIGINS
+        sync: false # entered in the Render dashboard
+      - key: P2I_DATA_DIR
+        value: /data
+      - key: P2I_DATABASE_URL
+        value: sqlite:////data/plan2ifc.db
+      - key: P2I_WORKER_THREADS
+        value: "2"
+      - key: P2I_MAX_UPLOAD_MB
+        value: "30"
+    disk:
+      name: floorplan2bim-data
+      mountPath: /data
+      sizeGB: 1
